@@ -816,11 +816,23 @@ export class SshFileSystem extends FileSystem {
     }
   }
 
+  /**
+   * 控制面小命令（realpath / chmod / ln 发布守卫）：有快速通道时走连接上常驻的
+   * `--noprofile --norc` 辅助 shell——慢 profile 主机（ModelArts Ascend：rc import
+   * torch ~15 s）上独立 exec 通道每条都要付这一次，文件解析/写入会慢到不可用。
+   * 用 `bash -c` 包一层让 `set -o pipefail` 等作用域留在子进程；stderr 在辅助
+   * shell 上不可得，报错退回 stdout / 退出码。无快速通道（测试桩）行为不变。
+   */
+  private async controlExec(connection: SshConnection, script: string): Promise<Awaited<ReturnType<SshConnection['exec']>>> {
+    if (connection.execFast === undefined) return await connection.exec(script)
+    return await connection.execFast(`bash -c ${quotePosixArg(script)}`)
+  }
+
   /** 远程 realpath（-m 容忍不存在；base64 传输避免 shell 特殊字符歧义）。 */
   private async canonicalPath(path: string, signal?: AbortSignal): Promise<string> {
     assertNotAborted(signal, 'resolve')
     const connection = await this.connectionFor()
-    const result = await connection.exec(`set -o pipefail; realpath -mz -- ${quotePosixArg(path)} | base64 -w0`)
+    const result = await this.controlExec(connection, `set -o pipefail; realpath -mz -- ${quotePosixArg(path)} | base64 -w0`)
     assertNotAborted(signal, 'resolve')
     if (!result.success) {
       throw new Error(result.stderr || result.stdout || `realpath failed with exit code ${result.exitCode}`)
@@ -910,22 +922,23 @@ export class SshFileSystem extends FileSystem {
     try {
       await sftpCallVoid((cb) => sftp.mkdir(stagingDirectory, cb))
       stagingDirectoryCreated = true
-      const chmodStaging = await connection.exec(`chmod 700 -- ${quotePosixArg(stagingDirectory)}`)
+      const chmodStaging = await this.controlExec(connection, `chmod 700 -- ${quotePosixArg(stagingDirectory)}`)
       if (!chmodStaging.success) {
-        throw new Error(chmodStaging.stderr || `chmod failed with exit code ${chmodStaging.exitCode}`)
+        throw new Error(chmodStaging.stderr || chmodStaging.stdout || `chmod failed with exit code ${chmodStaging.exitCode}`)
       }
       assertNotAborted(signal, 'write')
       await sftpCallVoid((cb) => sftp.writeFile(temporary, Buffer.from(content, 'utf8'), cb))
       assertNotAborted(signal, 'write')
       const mode = existing === undefined ? 0o600 : existing.mode & 0o777
-      const chmodContent = await connection.exec(`chmod ${mode.toString(8)} -- ${quotePosixArg(temporary)}`)
+      const chmodContent = await this.controlExec(connection, `chmod ${mode.toString(8)} -- ${quotePosixArg(temporary)}`)
       if (!chmodContent.success) {
-        throw new Error(chmodContent.stderr || `chmod failed with exit code ${chmodContent.exitCode}`)
+        throw new Error(chmodContent.stderr || chmodContent.stdout || `chmod failed with exit code ${chmodContent.exitCode}`)
       }
       assertNotAborted(signal, 'write')
       if (createIfAbsent) {
         const targetArg = quotePosixArg(targetPath)
-        const publication = await connection.exec(
+        const publication = await this.controlExec(
+          connection,
           `if ln -T -- ${quotePosixArg(temporary)} ${targetArg}; then printf created; `
           + `elif test -e ${targetArg} || test -L ${targetArg}; then printf exists; else exit 1; fi`,
         )

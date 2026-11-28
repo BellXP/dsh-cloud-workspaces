@@ -375,6 +375,32 @@ const fake = vi.hoisted(() => {
     state.sftp.seed()
   }
 
+  /** 常驻 --noprofile --norc 辅助 shell 通道：探针回显 + 控制命令按哨兵协议应答。 */
+  class FakeUtilityShell extends MiniEmitter {
+    stderr = new MiniEmitter()
+    closed = false
+    write(data: string) {
+      queueMicrotask(() => {
+        if (this.closed) return
+        if (data.includes('__DSH_REMOTE_IDE_READY__')) {
+          this.emit('data', Buffer.from('\n__DSH_REMOTE_IDE_READY__\n'))
+          return
+        }
+        const line = data.trim()
+        const sentinel = line.lastIndexOf("; printf '\\n__DSH_REMOTE_IDE_EXIT__")
+        const body = sentinel === -1 ? line : line.slice(0, sentinel)
+        const bashC = /^bash -c '([\s\S]*)'$/.exec(body)
+        const out = bashC === null ? { stdout: '', stderr: `unknown command: ${body}`, exitCode: 1 } : execScript(bashC[1]!.replace(/'\\''/g, "'"))
+        this.emit('data', Buffer.from(`${out.stdout}\n__DSH_REMOTE_IDE_EXIT__${out.exitCode}__\n`))
+      })
+    }
+    close() {
+      if (this.closed) return
+      this.closed = true
+      this.emit('close')
+    }
+  }
+
   class FakeClient extends MiniEmitter {
     static instances: FakeClient[] = []
     exec = vi.fn()
@@ -386,6 +412,13 @@ const fake = vi.hoisted(() => {
       super()
       FakeClient.instances.push(this)
       this.exec.mockImplementation((command: string, cb: (err: unknown, stream: FakeStream) => void) => {
+        // 常驻辅助 shell（engine 的 UtilityShell，fs seam 的 realpath/chmod/ln 走它）：
+        // 回显就绪探针；之后每笔写入是 `bash -c '<script>'`，解开交给 execScript。
+        if (command === 'bash --noprofile --norc') {
+          const shell = new FakeUtilityShell()
+          queueMicrotask(() => cb(null, shell as unknown as FakeStream))
+          return this
+        }
         const stream = new FakeStream()
         queueMicrotask(() => {
           cb(null, stream)

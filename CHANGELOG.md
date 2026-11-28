@@ -2,6 +2,11 @@
 
 All notable changes to `dsh-cloud-workspaces` are documented here.
 
+## [v0.10.13] — 2026-11-28
+
+### Fixed
+- **File resolution and writes on slow-profile hosts took 15 s per step.** The fs seam's `realpath` (run on every resolve/stat of a file) and the write publication (`chmod` ×2 plus the `ln -T` create guard) each opened their own exec channel, which on ModelArts Ascend nodes first pays the login rc (~15 s). They now go through the connection's persistent `--noprofile --norc` helper shell like the subprocess adapter's control commands (v0.10.11); measured on `dmtp-debug`, `realpath` dropped to ~130 ms. A symlinked workspace directory resolves to its target's canonical identity, which the bare SSH backend accepts (no sandbox fence).
+
 ## [v0.10.12] — 2026-11-27
 
 ### Added
