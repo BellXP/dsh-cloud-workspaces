@@ -5,10 +5,11 @@
  * 8/28 验证时连接一直失败（error 为字符串能过校验），成功路径从未走过网关。
  */
 
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
-import { jsonSafe, SshRemoteService } from '../src/typert'
+import { jsonSafe, SshRemoteService, HOST_TYPERT_CONTRIBUTION } from '../src/typert'
 import type { SshHostConfig } from '../src/host-settings'
+import { PortForwardManager } from '../src/port-forward'
 
 /** 轻量镜像网关断言：递归拒绝 undefined / 非有限数 / 非 plain object。 */
 function assertJsonSafe(value: unknown, ancestors: Set<unknown> = new Set()): void {
@@ -80,7 +81,7 @@ describe('SshRemoteService 端点结果 JSON-safe', () => {
         list: engineStub.list ?? (() => [{ alias: 'vm', auth: 'password' }]),
       },
     }
-    const service = new SshRemoteService(ctx, runtimeStub as never)
+    const service = new SshRemoteService(ctx, runtimeStub as never, new PortForwardManager({ forwardOut: async () => { throw new Error('not used') } }))
     return { service, upsertHost }
   }
 
@@ -123,6 +124,52 @@ describe('SshRemoteService 端点结果 JSON-safe', () => {
     await service.saveHost('vm', { host: '192.0.2.1', user: 'root', authType: 'password' })
     const payload = upsertHost.mock.calls[0]?.[0] as { auth: { kind: string; password?: string } }
     expect(payload.auth.password).toBe('secret')
+  })
+
+  describe('端口转发端点', () => {
+    const opened: PortForwardManager[] = []
+    const setupForwards = () => {
+      const manager = new PortForwardManager({ forwardOut: async () => { throw new Error('not used') } })
+      opened.push(manager)
+      const service = new SshRemoteService(new Context(), { engine: { list: () => [] } } as never, manager)
+      return { service, manager }
+    }
+    afterEach(() => { for (const manager of opened.splice(0)) manager.dispose() })
+
+    it('open → list → close，结果全部 JSON-safe 且无 undefined own-key', async () => {
+      const { service } = setupForwards()
+      const created = await service.openPortForward('vm', 6006, '', undefined, true)
+      expect(created.remoteHost).toBe('127.0.0.1')
+      // 6006 在开发机上可能被占（默认端口号被占 → 回退任意空闲端口），只断言形状。
+      expect(created.localPort).toBeGreaterThan(0)
+      expect(created.url).toBe(`http://127.0.0.1:${created.localPort}`)
+      expect(created.open).toBe(true)
+      assertJsonSafe(created)
+      assertJsonSafe(service.listPortForwards())
+      expect(service.closePortForward(created.id)).toEqual({ closed: true })
+      expect(service.closePortForward('pf-404')).toEqual({ closed: false })
+      assertJsonSafe(service.listPortForwards())
+    })
+
+    it('awaitPortForwardOpen(-1) 立即返回游标；新转发唤醒等待者', async () => {
+      const { service, manager } = setupForwards()
+      const cursor = await service.awaitPortForwardOpen(-1)
+      expect(cursor.forwards).toEqual([])
+      expect(cursor.cursor).toBe(0)
+      const waiting = service.awaitPortForwardOpen(0)
+      await manager.open({ alias: 'vm', remoteHost: '127.0.0.1', remotePort: 6006, open: true })
+      const result = await waiting
+      expect(result.forwards.map(f => f.remotePort)).toEqual([6006])
+      assertJsonSafe(result)
+    })
+
+    it('描述符声明四个端点，参数名与方法位置参数一致', () => {
+      const byMethod = new Map(HOST_TYPERT_CONTRIBUTION.invocations.map(i => [i.method, i.parameters.map(p => p.name).join(',')]))
+      expect(byMethod.get('listPortForwards')).toBe('')
+      expect(byMethod.get('openPortForward')).toBe('hostId,remotePort,remoteHost,localPort,open')
+      expect(byMethod.get('closePortForward')).toBe('id')
+      expect(byMethod.get('awaitPortForwardOpen')).toBe('afterSeq')
+    })
   })
 
   // 迁移用例已随 settings 镜像退役移除：0.1.7 起 store 是唯一权威，

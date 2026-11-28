@@ -6,9 +6,10 @@
  *    additionalProperties:false 拒绝。输出必须与 schema 声明严格对齐。
  */
 
-import { describe, expect, it, vi } from 'vitest'
-import { sshExecTool, sshListTool, sshLsTool } from '../src/tools'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { sshExecTool, sshListTool, sshLsTool, sshPortForwardTool } from '../src/tools'
 import type { SshRuntime } from '../src/ssh-service'
+import { PortForwardManager } from '../src/port-forward'
 
 /** 轻量镜像 lossless-JSON 断言（同 dsh-session walkJsonValue 语义）。 */
 function assertLosslessJson(value: unknown, ancestors: Set<unknown> = new Set()): void {
@@ -245,5 +246,56 @@ describe('ssh_exec run_in_background', () => {
     const tool = sshExecTool(stubRuntime(), undefined)
     const rendered = tool.output.render({}, { kind: 'background', jobId: 'ssh-3' } as never)
     expect(rendered[0]?.text).toContain('started background job ssh-3')
+  })
+})
+
+describe('ssh_port_forward', () => {
+  const managers: PortForwardManager[] = []
+  const makeTool = (engine: Record<string, unknown> = {}) => {
+    const forwards = new PortForwardManager({ forwardOut: async () => { throw new Error('unused') } })
+    managers.push(forwards)
+    return { forwards, tool: sshPortForwardTool(stubRuntime(engine), forwards) }
+  }
+  afterEach(() => { for (const manager of managers.splice(0)) manager.dispose() })
+
+  it('open/list/close 输出字段与 schema 严格一致且 lossless（additionalProperties:false 回归）', async () => {
+    const { tool, forwards } = makeTool()
+    const schema = tool.output.schema as unknown as { properties: Record<string, { items?: { properties: Record<string, unknown> }; properties?: Record<string, unknown> }> }
+    const rootDeclared = new Set(Object.keys(schema.properties))
+    const forwardDeclared = new Set(Object.keys(schema.properties.forward!.properties!))
+    const opened = await tool.execute({ action: 'open', remotePort: 6006 })
+    assertLosslessJson(opened)
+    expect(opened.forward?.alias).toBe('server')
+    expect(opened.forward?.open).toBe(true)
+    expect(opened.forward?.url).toBe(`http://127.0.0.1:${opened.forward?.localPort}`)
+    for (const key of Object.keys(opened)) expect(rootDeclared.has(key)).toBe(true)
+    for (const key of Object.keys(opened.forward!)) expect(forwardDeclared.has(key)).toBe(true)
+    const listed = await tool.execute({ action: 'list' })
+    assertLosslessJson(listed)
+    for (const key of Object.keys(listed)) expect(rootDeclared.has(key)).toBe(true)
+    const closed = await tool.execute({ action: 'close', id: opened.forward!.id })
+    assertLosslessJson(closed)
+    expect(closed).toEqual({ action: 'close', closed: true })
+    expect(forwards.list()).toEqual([])
+  })
+
+  it('缺 remotePort / close 缺 id 给出可操作的错误；openInSidebar=false 不宣告', async () => {
+    const { tool } = makeTool()
+    await expect(tool.execute({ action: 'open' })).rejects.toThrow('remotePort is required')
+    await expect(tool.execute({ action: 'close' })).rejects.toThrow('id is required')
+    const quiet = await tool.execute({ action: 'open', remotePort: 8888, remoteHost: 'localhost', openInSidebar: false })
+    expect(quiet.forward?.open).toBe(false)
+    expect(quiet.forward?.remoteHost).toBe('localhost')
+  })
+
+  it('render：open 文案给出 URL 与侧边栏浏览器兜底路径；list/close 文案', async () => {
+    const { tool } = makeTool()
+    const opened = await tool.execute({ action: 'open', remotePort: 6006 })
+    const text = tool.output.render({ action: 'open' }, opened as never)[0] as { text: string }
+    expect(text.text).toContain('port forward ready: server 127.0.0.1:6006 → http://127.0.0.1:')
+    expect(text.text).toContain('Browser')
+    expect((tool.output.render({ action: 'list' }, await tool.execute({ action: 'list' }) as never)[0] as { text: string }).text).toContain(opened.forward!.id)
+    expect((tool.output.render({ action: 'close', id: 'pf-1' }, { action: 'close', closed: true } as never)[0] as { text: string }).text).toBe('port forward pf-1 closed')
+    expect((tool.output.render({ action: 'list' }, { action: 'list', forwards: [] } as never)[0] as { text: string }).text).toContain('no port forwards')
   })
 })

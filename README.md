@@ -49,6 +49,7 @@ DSH's agent runs on your local machine. When your code, data or production box l
 
 - `ssh_list` / `ssh_exec` / `ssh_ls` / `ssh_read` / `ssh_write` — explicit remote access from any session (subject to preset scoping).
 - `ssh_workspace` — create a cloud workspace binding from chat.
+- `ssh_port_forward` — forward a service on the server (TensorBoard, Jupyter, a dev server) to `http://127.0.0.1:<port>` on the DSH machine, like `ssh -L`, without a child process; the web GUI then loads the URL in the right-sidebar **Browser** tab. Same target asked twice = one forward; the forward lives until closed or the Host restarts.
 
 ### Connection layer
 

@@ -15,12 +15,18 @@ import type { JobRegistry } from '@deepseek-ai/dsh-jobs'
 import type { ExecResult, RemoteDirEntry, SshHostSummary } from './protocol'
 import type { SshRuntime } from './ssh-service'
 import { jobOwnerOf, startRemoteJob, type JobExecLike } from './job-runner'
+import type { PortForwardManager, PortForwardRecord } from './port-forward'
 import { createPlaceholderDir, listPlaceholders } from './workspace'
 import { jsonSafe } from './jsonsafe'
 
 /** One text content block (the only render shape these tools emit). */
 function text(value: string): ContentBlock[] {
   return [{ type: 'text', text: value }]
+}
+
+/** `dmtp-debug 127.0.0.1:6006 → http://127.0.0.1:6006`. */
+function renderForward(forward: PortForwardRecord): string {
+  return `${forward.alias} ${forward.remoteHost}:${forward.remotePort} → ${forward.url}  (id ${forward.id})`
 }
 
 /** Host row subset the output schema models (the engine reports more). */
@@ -424,6 +430,96 @@ export function sshWorkspaceTool(runtime: SshRuntime) {
         return jsonSafe({ action: 'register' as const, ...base, title, registered })
       }
       return jsonSafe({ action: 'create' as const, ...base })
+    },
+  })
+}
+
+/** Forward a service on the remote server to a loopback port on the DSH machine (SSH `-L`). */
+export function sshPortForwardTool(runtime: SshRuntime, forwards: PortForwardManager) {
+  const forwardSchema = {
+    type: 'object',
+    additionalProperties: false,
+    properties: {
+      id: { type: 'string', required: true },
+      seq: { type: 'integer', required: true, description: 'Announcement order; changes whenever the forward is (re)announced.' },
+      alias: { type: 'string', required: true },
+      remoteHost: { type: 'string', required: true },
+      remotePort: { type: 'integer', required: true },
+      localPort: { type: 'integer', required: true },
+      url: { type: 'string', required: true, description: 'Loopback URL on the DSH machine (what the user opens).' },
+      open: { type: 'boolean', required: true, description: 'The page loads this URL in the right-sidebar Browser tab.' },
+      createdAt: { type: 'integer', required: true },
+      connections: { type: 'integer', required: true },
+      lastError: { type: 'string', description: 'Most recent channel failure; absent while the forward serves cleanly.' },
+    },
+  } as const
+  return defineTool({
+    name: 'ssh_port_forward',
+    description: 'Forward a TCP service listening on the remote server to http://127.0.0.1:<port> on the DSH machine ' +
+      '(SSH local port forwarding, like `ssh -L`): the service becomes reachable from the user\'s browser and from the ' +
+      'right-sidebar Browser tab. open = create (and, unless openInSidebar=false, load its URL in the sidebar Browser); ' +
+      'list = show forwards; close = stop one by id. Forwards live until closed or the Host restarts. ' +
+      'Typical: TensorBoard (6006), Jupyter (8888), a dev server. Start the service yourself with ssh_exec (run_in_background:true) first. ' +
+      'Triggers: tensorboard, jupyter, open/show/preview a web page or port from the server, port forward, tunnel.',
+    parameters: {
+      action: { type: 'string', enum: ['open', 'list', 'close'], description: 'open = forward a remote port; list = show forwards; close = stop one (needs id).', required: true },
+      remotePort: { type: 'integer', description: 'Port the service listens on, as seen from the server (open).' },
+      remoteHost: { type: 'string', description: 'Host the service listens on, as seen from the server. Default 127.0.0.1 (a service on the node itself).' },
+      localPort: { type: 'integer', description: 'Loopback port on the DSH machine. Default: the same number, or any free port when that one is taken.' },
+      openInSidebar: { type: 'boolean', description: 'Also load the forwarded URL in the right-sidebar Browser tab (default true).' },
+      id: { type: 'string', description: 'Forward id from open/list (close).' },
+      alias: { type: 'string', description: 'Host alias from ssh_list. Defaults to the active connection.' },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          action: { type: 'string', enum: ['open', 'list', 'close'], required: true },
+          forward: forwardSchema,
+          forwards: { type: 'array', items: forwardSchema },
+          closed: { type: 'boolean', description: 'close: whether the id matched a forward.' },
+        },
+      },
+      render: (_args, value) => {
+        if (value.action === 'list') {
+          if (value.forwards === undefined || value.forwards.length === 0) return text('no port forwards — call open with a remotePort')
+          return text(['id | alias | remote → local url | connections', '--- | --- | --- | ---',
+            ...value.forwards.map(f => `${f.id} | ${renderForward(f)} | ${f.connections}${f.lastError === undefined ? '' : `  [error: ${f.lastError}]`}`)].join('\n'))
+        }
+        if (value.action === 'close') {
+          return text(value.closed === true ? `port forward ${String((_args as { id?: string }).id)} closed` : `no port forward with id ${String((_args as { id?: string }).id)}`)
+        }
+        const forward = value.forward
+        if (forward === undefined) return text('port forward was not created')
+        return text([
+          `port forward ready: ${renderForward(forward)}`,
+          forward.open
+            ? `opening ${forward.url} in the right-sidebar Browser tab. Tell the user it is ready there; if the tab does not appear, they can open the right sidebar "+" → 浏览器 and enter ${forward.url} (or open it in a system browser).`
+            : `open ${forward.url} in a browser (right sidebar "+" → 浏览器, or a system browser).`,
+        ].join('\n'))
+      },
+    },
+    async execute(args: { action: 'open' | 'list' | 'close'; remotePort?: number; remoteHost?: string; localPort?: number; openInSidebar?: boolean; id?: string; alias?: string }) {
+      if (args.action === 'list') {
+        return jsonSafe({ action: 'list' as const, forwards: forwards.list() })
+      }
+      if (args.action === 'close') {
+        const id = args.id?.trim() ?? ''
+        if (id === '') throw new Error('id is required to close a port forward (see list)')
+        return jsonSafe({ action: 'close' as const, closed: forwards.close(id) })
+      }
+      const alias = resolveAlias(runtime, args.alias)
+      const remotePort = args.remotePort
+      if (remotePort === undefined) throw new Error('remotePort is required to open a port forward')
+      const forward = await forwards.open({
+        alias,
+        remoteHost: args.remoteHost === undefined || args.remoteHost.trim() === '' ? '127.0.0.1' : args.remoteHost,
+        remotePort,
+        localPort: args.localPort,
+        open: args.openInSidebar !== false,
+      })
+      return jsonSafe({ action: 'open' as const, forward })
     },
   })
 }

@@ -25,6 +25,7 @@ import type { HostPayload, ImportResult } from './protocol'
 import { createPlaceholderDir, listPlaceholders } from './workspace'
 import { jsonSafe } from './jsonsafe'
 import { debugLog } from './debug-log'
+import type { PortForwardManager, PortForwardRecord } from './port-forward'
 import type { WorkspaceRegistry } from '@deepseek-ai/dsh-workspace'
 
 /** ctx.workspaceRegistry 的形状（可选服务，经 ctx.get 读取，无 inject 要求）。 */
@@ -88,6 +89,10 @@ export const HOST_TYPERT_CONTRIBUTION: TypertContribution = {
     hostInvocation('listPlaceholders', []),
     hostInvocation('importHosts', ['update']),
     hostInvocation('refreshLoginEnv', ['hostId']),
+    hostInvocation('listPortForwards', []),
+    hostInvocation('openPortForward', ['hostId', 'remotePort', 'remoteHost', 'localPort', 'open']),
+    hostInvocation('closePortForward', ['id']),
+    hostInvocation('awaitPortForwardOpen', ['afterSeq']),
   ],
   model: EMPTY_MODEL,
 }
@@ -101,14 +106,17 @@ export const HOST_TYPERT_CONTRIBUTION: TypertContribution = {
  */
 export class SshRemoteService extends Service {
   private readonly runtime: SshRuntime
+  /** Host-owned SSH port forwards (ssh_* tools and this endpoint share one table). */
+  private readonly forwards: PortForwardManager
   /** 宿主 ctx（workspaceRegistry 等可选服务经 ctx.get 读取）。 */
   private readonly runtimeCtx: Context
   /** 绑定声明——gateway validateBinding 按此反射名检查，不可改名。 */
   readonly typertRemote: unknown
 
-  constructor(ctx: Context, runtime: SshRuntime) {
+  constructor(ctx: Context, runtime: SshRuntime, forwards: PortForwardManager) {
     super(ctx, REMOTE_SERVICE)
     this.runtime = runtime
+    this.forwards = forwards
     this.runtimeCtx = ctx
     this.typertRemote = bindTypertRemote(this, REMOTE_SERVICE)
   }
@@ -334,5 +342,44 @@ export class SshRemoteService extends Service {
   async refreshLoginEnv(hostId: string): Promise<{ remotePath: string; generatedAt: number; varCount: number }> {
     const record = await this.runtime.captureLoginEnv(hostId)
     return jsonSafe(record)
+  }
+
+  // -------------------------------------------------------- port forwards
+
+  /** All SSH port forwards (loopback listener → remote service). */
+  listPortForwards(): { forwards: PortForwardRecord[] } {
+    return jsonSafe({ forwards: this.forwards.list() })
+  }
+
+  /**
+   * Forward `127.0.0.1:<localPort>` on the DSH machine to `remoteHost:remotePort`
+   * as seen from the host. `localPort` omitted (or 0) = the remote port number,
+   * or any free port when that one is taken. `open` announces the forward to
+   * the page, which loads its URL in the right-sidebar Browser tab.
+   */
+  async openPortForward(hostId: string, remotePort: number, remoteHost: string, localPort: number | undefined, open: boolean): Promise<PortForwardRecord> {
+    const record = await this.forwards.open({
+      alias: hostId,
+      remoteHost: remoteHost === '' ? '127.0.0.1' : remoteHost,
+      remotePort,
+      localPort: localPort === undefined || localPort === 0 ? undefined : localPort,
+      open,
+    })
+    return jsonSafe(record)
+  }
+
+  /** Close one forward (false when its id is unknown). */
+  closePortForward(id: string): { closed: boolean } {
+    return { closed: this.forwards.close(id) }
+  }
+
+  /**
+   * Long poll behind the sidebar Browser hand-off: returns forwards announced
+   * after `afterSeq`, holding up to 20 s when there are none. A negative
+   * `afterSeq` returns only the cursor (a page that just loaded adopts it
+   * without replaying older announcements).
+   */
+  async awaitPortForwardOpen(afterSeq: number): Promise<{ forwards: PortForwardRecord[]; cursor: number }> {
+    return jsonSafe(await this.forwards.awaitAnnounced({ afterSeq, timeoutMs: 20_000 }))
   }
 }

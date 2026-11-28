@@ -21,8 +21,9 @@ import z from '@deepseek-ai/schemastery'
 import type {} from '@deepseek-ai/dsh-tools'
 import type {} from '@deepseek-ai/dsh-system-prompt'
 import SshRuntime from './ssh-service'
-import { sshExecTool, sshListTool, sshLsTool, sshReadTool, sshWorkspaceTool, sshWriteTool } from './tools'
+import { sshExecTool, sshListTool, sshLsTool, sshPortForwardTool, sshReadTool, sshWorkspaceTool, sshWriteTool } from './tools'
 import { HOST_TYPERT_CONTRIBUTION, REMOTE_SERVICE, SshRemoteService } from './typert'
+import { PortForwardManager } from './port-forward'
 import { installSessionRouting, sessionSectionText } from './session-tools'
 import { installRemoteFsSeam } from './seam-fs'
 import { installRemoteTerminalSeam } from './seam-terminal'
@@ -75,7 +76,7 @@ const DEFAULT_ENABLED = true
 const DEFAULT_ANNOUNCE = true
 
 /** Model-facing announcement: plugin presence and limits. */
-export const REMOTE_GUIDANCE = '本机已安装 dsh-remote-ide（远程工作区）：在「添加工作区」里选「云端（SSH）」即可把服务器目录绑定为工作区——该会话的 bash/read/write/edit/glob/grep 与 ssh_* 工具会自动在该服务器上执行，和本地一样。也可用 ssh_list 列出已配置主机、ssh_workspace 绑定远程目录。长命令（安装/构建/测试套件）用 bash 或 ssh_exec 的 run_in_background:true 起后台，随后 job_output/job_list 轮询、job_kill 终止。限制：需先在 设置 → SSH 连接 配置主机；远程命令消耗真实服务器资源；密码以明文存在用户主目录私有文件（0600）。用户提到「SSH / 远程服务器 / 远程开发 / 云端工作区」时即指本插件。'
+export const REMOTE_GUIDANCE = '本机已安装 dsh-remote-ide（远程工作区）：在「添加工作区」里选「云端（SSH）」即可把服务器目录绑定为工作区——该会话的 bash/read/write/edit/glob/grep 与 ssh_* 工具会自动在该服务器上执行，和本地一样。也可用 ssh_list 列出已配置主机、ssh_workspace 绑定远程目录、ssh_port_forward 把服务器上的网页服务（tensorboard/jupyter/开发服务器端口）转发到本机 http://127.0.0.1:<端口> 并在右侧边栏浏览器里打开。长命令（安装/构建/测试套件）用 bash 或 ssh_exec 的 run_in_background:true 起后台，随后 job_output/job_list 轮询、job_kill 终止。限制：需先在 设置 → SSH 连接 配置主机；远程命令消耗真实服务器资源；密码以明文存在用户主目录私有文件（0600）。用户提到「SSH / 远程服务器 / 远程开发 / 云端工作区」时即指本插件。'
 
 /** Tool-guidance band order. */
 const SECTION_ORDER = 150
@@ -115,6 +116,15 @@ export async function apply(ctx: Context, config?: Config): Promise<void> {
   const runtime = ctx.get('ssh')
   if (!runtime) throw new Error('dsh-remote-ide: SshRuntime did not provide ctx.ssh')
 
+  // Host-owned SSH port forwards (ssh_port_forward tool + ssh-remote endpoints
+  // share one table). Every socket opens its own direct-tcpip channel on the
+  // engine's pooled connection; listeners die with the plugin.
+  const forwards = new PortForwardManager(
+    { forwardOut: (alias, host, port) => runtime.engine.forwardOut(alias, host, port) },
+    (alias) => runtime.engine.get(alias) !== undefined,
+  )
+  ctx.effect(() => () => forwards.dispose(), 'dsh-remote-ide: port forwards')
+
   const tools = [
     sshListTool(runtime),
     // 后台任务生产者：ctx.jobs 由 dsh-base 装入（可选服务，缺失=能力不可用）。
@@ -123,6 +133,7 @@ export async function apply(ctx: Context, config?: Config): Promise<void> {
     sshReadTool(runtime),
     sshWriteTool(runtime),
     sshWorkspaceTool(runtime),
+    sshPortForwardTool(runtime, forwards),
   ]
   let disposeTools: (() => void) | undefined
   let disposeSection: (() => void) | undefined
@@ -176,7 +187,7 @@ export async function apply(ctx: Context, config?: Config): Promise<void> {
   ctx.inject(['typert'], (scope) => {
     debugLog('typert service available — registering ssh-remote contribution')
     try {
-      const remote = new SshRemoteService(scope, runtime)
+      const remote = new SshRemoteService(scope, runtime, forwards)
       // 严格描述符注册（face:'host' + invocations）；gateway 的 claimsEndpoint
       // 按 local 注册表命中端点，SRC 回退无需装饰器。
       scope.typert.register(HOST_TYPERT_CONTRIBUTION)

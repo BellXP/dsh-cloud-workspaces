@@ -2,6 +2,14 @@
 
 All notable changes to `dsh-cloud-workspaces` are documented here.
 
+## [v0.10.14] — 2026-11-28
+
+### Added
+- **`ssh_port_forward`: SSH local port forwarding owned by the Host, handed off to the sidebar Browser.** `open` starts a loopback listener on the DSH machine (`127.0.0.1:<localPort>`, default the remote port number, else any free port) whose every socket is piped into a `direct-tcpip` channel on the engine's pooled connection — the equivalent of `ssh -L` with no child process, immune to slow login rc (forwarding never opens an exec channel), and each socket reconnects on its own after a dropped connection. The same (host, remote host, port) asked twice is one forward. Refused channels close the client socket and record `lastError` on the forward instead of failing the listener. `list` and `close` manage the table; forwards die with the plugin.
+- The web client long-polls `ssh-remote/awaitPortForwardOpen` and loads each announced forward's URL in the right-sidebar **Browser** tab (the same `sidebarRight.openTab('browser', { params: { url } })` call the Browser panel uses for popups). The first poll only adopts the cursor, so a page refresh never replays older announcements; a missing sidebar service or no on-screen session is a console warning, not an error.
+- Typert endpoints `listPortForwards`, `openPortForward`, `closePortForward`, `awaitPortForwardOpen`; system-prompt guidance mentions the tool.
+- Tests (+13, 235 total): byte flow through a real loopback echo service, fallback and explicit-port-in-use, refused channel, validation, close/dispose, long-poll wake-up and cursor; tool output aligned with its schema and lossless-JSON.
+
 ## [v0.10.13] — 2026-11-28
 
 ### Fixed

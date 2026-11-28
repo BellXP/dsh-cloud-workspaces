@@ -56,7 +56,7 @@ window.__ModuleLoader__.load({
         result: { mode: 'src-json' },
       }
     }
-    const PARAM_NAMES = ['id', 'patch', 'hostId', 'cfg', 'path', 'remotePath', 'update']
+    const PARAM_NAMES = ['id', 'patch', 'hostId', 'cfg', 'path', 'remotePath', 'update', 'remotePort', 'remoteHost', 'localPort', 'open', 'afterSeq']
     const CLIENT_TYPERT_REMOTE = {
       package: REMOTE_PACKAGE,
       schemas: PARAM_NAMES.map((name) => ({ name, create: () => PASSTHROUGH_SCHEMA })),
@@ -72,6 +72,11 @@ window.__ModuleLoader__.load({
         desc('listPlaceholders', [], 'ListPlaceholdersResult'),
         desc('importHosts', ['update'], 'ImportHostsResult'),
         desc('refreshLoginEnv', ['hostId'], 'RefreshLoginEnvResult'),
+        // 端口转发（ssh_port_forward 工具共用同一张表）
+        desc('listPortForwards', [], 'ListPortForwardsResult'),
+        desc('openPortForward', ['hostId', 'remotePort', 'remoteHost', 'localPort', 'open'], 'OpenPortForwardResult'),
+        desc('closePortForward', ['id'], 'ClosePortForwardResult'),
+        desc('awaitPortForwardOpen', ['afterSeq'], 'AwaitPortForwardOpenResult'),
       ],
     }
 
@@ -1250,6 +1255,48 @@ window.__ModuleLoader__.load({
           throw error
         }
       }, 'dsh-remote-ide: typert mount')
+
+      // SSH 端口转发 → 右侧边栏浏览器：host 半没有插件可用的推送事件（转发事件是核心
+      // 白名单），所以用一条长轮询端点收「新开的转发」。首个调用用 -1 只取游标，
+      // 页面刷新不会重放旧宣告；失败（host 半未升级/网关超时）退避重试，绝不抛出。
+      ctx.effect(() => {
+        const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+        const openInSidebarBrowser = (url) => {
+          let sidebarRight
+          try { sidebarRight = ctx.get('sidebarRight') } catch { sidebarRight = undefined }
+          if (!sidebarRight || typeof sidebarRight.openTab !== 'function') {
+            console.warn('[dsh-remote-ide] sidebarRight unavailable — open', url, 'in the right sidebar Browser manually')
+            return
+          }
+          try {
+            // 与官方浏览器面板自己开新页的调用完全一致（kind 'browser'，params.url 为初始地址）。
+            sidebarRight.openTab('browser', { params: { url }, revealIfOpened: false })
+          } catch (error) {
+            // 无在屏会话时 openTab 抛错（快捷键同款「请先打开一个会话」）。
+            console.warn('[dsh-remote-ide] sidebar browser open failed:', error && error.message, '— url:', url)
+          }
+        }
+        let stopped = false
+        let cursor = -1
+        const run = async () => {
+          while (!stopped) {
+            let result
+            try {
+              result = unwrap(await withTimeout(svc().awaitPortForwardOpen(cursor), 35_000, 'await port forwards'), null)
+            } catch {
+              await sleep(8_000)
+              continue
+            }
+            if (!result || typeof result.cursor !== 'number') { await sleep(8_000); continue }
+            cursor = result.cursor
+            for (const forward of result.forwards || []) {
+              if (forward && forward.open === true && typeof forward.url === 'string') openInSidebarBrowser(forward.url)
+            }
+          }
+        }
+        void run()
+        return () => { stopped = true }
+      }, 'dsh-remote-ide: port forward → sidebar browser')
 
       const load = () => refresh()
       const reloadPlaceholders = async () => {
