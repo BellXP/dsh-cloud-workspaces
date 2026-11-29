@@ -288,6 +288,16 @@ describe('ssh_port_forward', () => {
     expect(quiet.forward?.remoteHost).toBe('localhost')
   })
 
+  it('ports：经 execUtility 列出监听端口，输出与 schema 一致', async () => {
+    const { tool } = makeTool({ execUtility: async (_alias: string, _command: string) => ({ success: true, exitCode: 0, timedOut: false, stdout: 'LISTEN 0 128 *:6006 *:* users:(("tensorboard",pid=9,fd=5))', stderr: '', durationMs: 1 }) })
+    const out = await tool.execute({ action: 'ports' })
+    assertLosslessJson(out)
+    expect(out.ports).toEqual([{ port: 6006, addresses: ['0.0.0.0'], connectHost: '127.0.0.1', process: 'tensorboard' }])
+    const text = tool.output.render({ action: 'ports' }, out as never)[0] as { text: string }
+    expect(text.text).toContain('6006 | 0.0.0.0 | tensorboard')
+    expect((tool.output.render({ action: 'ports' }, { action: 'ports', ports: [] } as never)[0] as { text: string }).text).toContain('no listening TCP ports')
+  })
+
   it('render：open 文案给出 URL 与侧边栏浏览器兜底路径；list/close 文案', async () => {
     const { tool } = makeTool()
     const opened = await tool.execute({ action: 'open', remotePort: 6006 })

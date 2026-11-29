@@ -6,7 +6,39 @@
 
 import * as net from 'node:net'
 import { afterEach, describe, expect, it } from 'vitest'
-import { PortForwardManager } from '../src/port-forward'
+import { LISTENING_PORTS_COMMAND, parseListeningPorts, PortForwardManager } from '../src/port-forward'
+
+describe('parseListeningPorts（ss -ltnp 输出）', () => {
+  // 真机 dmtp-debug 的形状：登录 banner、IPv4/IPv6/通配地址、带与不带进程名。
+  const sample = [
+    'Using user ma-user',
+    'State  Recv-Q Send-Q Local Address:Port  Peer Address:Port Process',
+    'LISTEN 0      128    127.0.0.1:9627      0.0.0.0:*',
+    'LISTEN 0      5      [::]:8888           [::]:*      users:(("jupyter-lab",pid=456,fd=7))',
+    'LISTEN 0      128    0.0.0.0:8888        0.0.0.0:*',
+    'LISTEN 0      128    *:6040              *:*          users:(("python3",pid=12,fd=3),("python3",pid=12,fd=4))',
+    'LISTEN 0      128    172.16.39.228:2222  0.0.0.0:*    users:(("sshd",pid=1,fd=3))',
+    '',
+  ].join('\r\n')
+
+  it('按端口聚合地址、取首个进程名、端口升序；非 LISTEN 行忽略', () => {
+    expect(parseListeningPorts(sample)).toEqual([
+      { port: 2222, addresses: ['172.16.39.228'], connectHost: '172.16.39.228', process: 'sshd' },
+      { port: 6040, addresses: ['0.0.0.0'], connectHost: '127.0.0.1', process: 'python3' },
+      { port: 8888, addresses: ['[::]', '0.0.0.0'], connectHost: '127.0.0.1', process: 'jupyter-lab' },
+      { port: 9627, addresses: ['127.0.0.1'], connectHost: '127.0.0.1' },
+    ])
+  })
+
+  it('空输出 / 无 ss 的主机 → 空列表', () => {
+    expect(parseListeningPorts('')).toEqual([])
+    expect(parseListeningPorts('bash: ss: command not found')).toEqual([])
+    expect(parseListeningPorts('LISTEN 0 128 127.0.0.1:6006 0.0.0.0:* users:(("tensorboard",pid=9,fd=5))')).toEqual([
+      { port: 6006, addresses: ['127.0.0.1'], connectHost: '127.0.0.1', process: 'tensorboard' },
+    ])
+    expect(LISTENING_PORTS_COMMAND).toContain('ss -ltnp')
+  })
+})
 
 /** 回环 echo 服务（冒充远端 127.0.0.1:port 上的服务）。 */
 async function startEcho(): Promise<{ port: number; close: () => void }> {

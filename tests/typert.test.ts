@@ -163,6 +163,18 @@ describe('SshRemoteService 端点结果 JSON-safe', () => {
       assertJsonSafe(result)
     })
 
+    it('listRemotePorts：经 execUtility 跑 ss 并解析；描述符声明该方法', async () => {
+      const commands: string[] = []
+      const service = new SshRemoteService(new Context(), {
+        engine: { list: () => [], execUtility: async (_alias: string, command: string) => { commands.push(command); return { success: true, exitCode: 0, timedOut: false, stdout: 'LISTEN 0 128 127.0.0.1:6006 0.0.0.0:* users:(("tensorboard",pid=9,fd=5))', stderr: '', durationMs: 1 } } },
+      } as never, new PortForwardManager({ forwardOut: async () => { throw new Error('x') } }))
+      const result = await service.listRemotePorts('vm')
+      expect(commands[0]).toContain('ss -ltnp')
+      expect(result.ports).toEqual([{ port: 6006, addresses: ['127.0.0.1'], connectHost: '127.0.0.1', process: 'tensorboard' }])
+      assertJsonSafe(result)
+      expect(HOST_TYPERT_CONTRIBUTION.invocations.find(i => i.method === 'listRemotePorts')?.parameters.map(p => p.name)).toEqual(['hostId'])
+    })
+
     it('描述符声明四个端点，参数名与方法位置参数一致', () => {
       const byMethod = new Map(HOST_TYPERT_CONTRIBUTION.invocations.map(i => [i.method, i.parameters.map(p => p.name).join(',')]))
       expect(byMethod.get('listPortForwards')).toBe('')

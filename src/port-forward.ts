@@ -66,6 +66,53 @@ export interface AwaitOptions {
   readonly timeoutMs: number
 }
 
+/** `ss -ltnp` on the server (process names for the caller's own processes), with fallbacks. */
+export const LISTENING_PORTS_COMMAND = 'ss -ltnpH 2>/dev/null || ss -ltn 2>/dev/null || netstat -ltnp 2>/dev/null || true'
+
+/** A TCP port the remote host listens on, as `ss -ltn` reports it. */
+export interface ListeningPort {
+  readonly port: number
+  /** Addresses it is bound to (`*`/`0.0.0.0`/`[::]` = every interface). */
+  readonly addresses: string[]
+  /** Where on that host a forward should connect: loopback when the port is reachable there. */
+  readonly connectHost: string
+  /** Process name from `ss -ltnp` (only for the caller's own processes). */
+  readonly process?: string
+}
+
+/**
+ * Parse `ss -ltnp` / `ss -ltn` output into one row per port, lowest port first.
+ * Lines that are not LISTEN rows (a login banner, headers, netstat) are ignored.
+ */
+export function parseListeningPorts(stdout: string): ListeningPort[] {
+  const byPort = new Map<number, { addresses: string[]; process?: string }>()
+  for (const raw of stdout.split(/\r?\n/)) {
+    const line = raw.trim()
+    if (!/^LISTEN\b/i.test(line)) continue
+    const fields = line.split(/\s+/)
+    const local = fields[3]
+    const match = local === undefined ? undefined : /^(.*):(\d+)$/.exec(local)
+    if (match === null || match === undefined) continue
+    const port = Number(match[2])
+    const address = match[1] === '*' ? '0.0.0.0' : match[1]
+    const entry = byPort.get(port) ?? { addresses: [] }
+    if (!entry.addresses.includes(address)) entry.addresses.push(address)
+    const process = /users:\(\("([^"]+)"/.exec(line)?.[1]
+    if (process !== undefined && entry.process === undefined) entry.process = process
+    byPort.set(port, entry)
+  }
+  return [...byPort.entries()].sort(([a], [b]) => a - b).map(([port, entry]) => {
+    const everywhere = entry.addresses.some((address) => address === '0.0.0.0' || address === '[::]')
+    const loopback = entry.addresses.find((address) => address === '127.0.0.1' || address === '[::1]')
+    return {
+      port,
+      addresses: entry.addresses,
+      connectHost: everywhere || loopback !== undefined ? '127.0.0.1' : entry.addresses[0],
+      ...(entry.process === undefined ? {} : { process: entry.process }),
+    }
+  })
+}
+
 function parsePort(value: unknown, label: string): number {
   const port = typeof value === 'number' ? value : Number(value)
   if (!Number.isInteger(port) || port < 1 || port > 65535) {

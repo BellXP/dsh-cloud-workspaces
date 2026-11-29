@@ -20,12 +20,13 @@ import { bindTypertRemote } from '@deepseek-ai/dsh-typert-protocol'
 import type { InvocationDescriptor, TypertCodec } from '@deepseek-ai/dsh-typert-protocol'
 import type { TypertContribution } from '@deepseek-ai/dsh-typert-registry'
 import type { SshRuntime } from './ssh-service'
+import type { ListeningPort, PortForwardManager, PortForwardRecord } from './port-forward'
 import type { SshHostConfig } from './host-settings'
 import type { HostPayload, ImportResult } from './protocol'
 import { createPlaceholderDir, listPlaceholders } from './workspace'
 import { jsonSafe } from './jsonsafe'
 import { debugLog } from './debug-log'
-import type { PortForwardManager, PortForwardRecord } from './port-forward'
+import { LISTENING_PORTS_COMMAND, parseListeningPorts } from './port-forward'
 import type { WorkspaceRegistry } from '@deepseek-ai/dsh-workspace'
 
 /** ctx.workspaceRegistry 的形状（可选服务，经 ctx.get 读取，无 inject 要求）。 */
@@ -93,6 +94,7 @@ export const HOST_TYPERT_CONTRIBUTION: TypertContribution = {
     hostInvocation('openPortForward', ['hostId', 'remotePort', 'remoteHost', 'localPort', 'open']),
     hostInvocation('closePortForward', ['id']),
     hostInvocation('awaitPortForwardOpen', ['afterSeq']),
+    hostInvocation('listRemotePorts', ['hostId']),
   ],
   model: EMPTY_MODEL,
 }
@@ -381,5 +383,16 @@ export class SshRemoteService extends Service {
    */
   async awaitPortForwardOpen(afterSeq: number): Promise<{ forwards: PortForwardRecord[]; cursor: number }> {
     return jsonSafe(await this.forwards.awaitAnnounced({ afterSeq, timeoutMs: 20_000 }))
+  }
+
+  /**
+   * TCP ports the host listens on right now (`ss -ltnp` on the connection's
+   * helper shell, so slow login profiles cost nothing): the picker for a
+   * manual forward, where the port is whatever the user's service took.
+   * stdout is parsed leniently; a host without `ss` yields an empty list.
+   */
+  async listRemotePorts(hostId: string): Promise<{ ports: ListeningPort[] }> {
+    const result = await this.runtime.engine.execUtility(hostId, LISTENING_PORTS_COMMAND, 20_000)
+    return jsonSafe({ ports: parseListeningPorts(result.stdout) })
   }
 }

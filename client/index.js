@@ -77,6 +77,7 @@ window.__ModuleLoader__.load({
         desc('openPortForward', ['hostId', 'remotePort', 'remoteHost', 'localPort', 'open'], 'OpenPortForwardResult'),
         desc('closePortForward', ['id'], 'ClosePortForwardResult'),
         desc('awaitPortForwardOpen', ['afterSeq'], 'AwaitPortForwardOpenResult'),
+        desc('listRemotePorts', ['hostId'], 'ListRemotePortsResult'),
       ],
     }
 
@@ -694,6 +695,104 @@ window.__ModuleLoader__.load({
     }
 
     /** 设置页区块：主机列表 + 添加/编辑 + 远端目录 → 工作区。 */
+    /**
+     * 端口转发区块（设置卡内，不经 agent）：把服务器上正在监听的网页服务
+     * （TensorBoard / Jupyter / 开发服务器）映射到本机 http://127.0.0.1:<端口>，
+     * 并在右侧边栏浏览器里打开。端口未必是默认值——「扫描监听端口」在服务器上
+     * 跑一次 ss，列出来直接点。
+     */
+    /** apply() 注入给 PortForwardsBlock 的动作集合（模块级，供闭包读取；未 apply 时为 null）。 */
+    let forwardDeps = null
+
+    function PortForwardsBlock({ hosts }) {
+      const { svc, openInSidebarBrowser } = forwardDeps
+      const [forwards, setForwards] = useState([])
+      const [hostId, setHostId] = useState(hosts.length === 1 ? hosts[0].id : (hosts[0] ? hosts[0].id : ''))
+      const [port, setPort] = useState('')
+      const [remoteHost, setRemoteHost] = useState('127.0.0.1')
+      const [ports, setPorts] = useState(null) // null = 未扫描；[] = 没有监听
+      const [busy, setBusy] = useState('')
+      const [error, setError] = useState('')
+      useEffect(() => {
+        if (!hostId && hosts.length) setHostId(hosts[0].id)
+      }, [hosts, hostId])
+      useEffect(() => {
+        let alive = true
+        svc().listPortForwards().then((res) => { if (alive) setForwards(unwrap(res, { forwards: [] }).forwards || []) }, () => {})
+        return () => { alive = false }
+      }, [])
+
+      const pickPort = (p) => {
+        setPort(String(p.port))
+        setRemoteHost(p.connectHost || '127.0.0.1')
+      }
+      const run = async (label, fn) => {
+        if (busy) return
+        setBusy(label); setError('')
+        try { await fn() } catch (e) { setError(String((e && e.message) || e)) }
+        setBusy('')
+      }
+      const scan = () => run('scan', async () => {
+        const res = await withTimeout(svc().listRemotePorts(hostId), 40_000, '扫描监听端口')
+        const value = unwrap(res, null)
+        if (!value) throw new Error(resError(res, '扫描失败'))
+        setPorts(value.ports || [])
+      })
+      const forward = () => run('forward', async () => {
+        const number = Number.parseInt(port, 10)
+        if (!hostId) throw new Error('请选择主机')
+        if (!Number.isInteger(number) || number < 1 || number > 65535) throw new Error('端口须为 1–65535')
+        const res = await withTimeout(svc().openPortForward(hostId, number, remoteHost.trim() || '127.0.0.1', undefined, true), 30_000, '建立转发')
+        const record = unwrap(res, null)
+        if (!record) throw new Error(resError(res, '建立转发失败'))
+        setForwards(unwrap(await svc().listPortForwards(), { forwards: [] }).forwards || [])
+        // open=true 已经通过长轮询送到页面；这里直接再开一次，侧边栏浏览器立刻出现。
+        openInSidebarBrowser(record.url)
+      })
+      const close = (id) => run('close', async () => {
+        await svc().closePortForward(id)
+        setForwards(unwrap(await svc().listPortForwards(), { forwards: [] }).forwards || [])
+      })
+
+      const hostLabel = (host) => (host.name || host.id) + '（' + host.user + '@' + host.host + '）'
+      const selected = hosts.find((x) => x.id === hostId)
+      return h('div', { className: 'dri-dirBrowser', id: 'dri-port-forwards' },
+        h('div', { className: 'dri-subtitle', style: { margin: '0 0 4px' } }, '端口转发'),
+        h('p', { className: 'dri-hint', style: { margin: '0 0 12px', lineHeight: 1.7 } },
+          '先在侧边栏终端里把服务起好（例如 tensorboard --logdir … --port 6006），再把它的端口转发到本机，点「打开」在右侧边栏浏览器里查看。端口不固定——点「扫描监听端口」列出服务器上正在监听的端口。'),
+        h('div', { className: 'dri-field' }, h('label', null, 'SSH 主机'),
+          h('select', { value: hostId, 'aria-label': '端口转发主机', onChange: (e) => { setHostId(e.target.value); setPorts(null) } },
+            hosts.map((host) => h('option', { key: host.id, value: host.id }, hostLabel(host))))),
+        h('div', { className: 'dri-dirActions', style: { marginTop: 10 } },
+          h('input', { className: 'dri-newDir', value: port, placeholder: '端口，如 6006', 'aria-label': '远端端口', inputMode: 'numeric',
+            onChange: (e) => setPort(e.target.value.replace(/\D/g, '')),
+            onKeyDown: (e) => { if (e.key === 'Enter') { e.preventDefault(); void forward() } } }),
+          h('input', { className: 'dri-newDir', style: { maxWidth: 150 }, value: remoteHost, placeholder: '127.0.0.1', 'aria-label': '远端地址', title: '服务监听地址（从服务器看）。一般保持 127.0.0.1',
+            onChange: (e) => setRemoteHost(e.target.value) }),
+          h('button', { className: 'dri-btn dri-btn-primary', disabled: !!busy || !port, title: '转发并在右侧边栏浏览器打开', onClick: forward }, busy === 'forward' ? '转发中…' : '转发并打开'),
+          h('button', { className: 'dri-btn', disabled: !!busy || !hostId, title: '在服务器上运行 ss -ltnp，列出正在监听的 TCP 端口', onClick: scan }, busy === 'scan' ? '扫描中…' : '扫描监听端口')),
+        error ? h('p', { className: 'dri-error', role: 'alert', style: { margin: '8px 0 0' } }, error) : null,
+        ports !== null
+          ? (ports.length === 0
+              ? h('p', { className: 'dri-hint', style: { margin: '8px 0 0' } }, selected ? hostLabel(selected) + ' 上没有发现监听中的 TCP 端口（或没有 ss/netstat）。' : '没有发现监听中的 TCP 端口。')
+              : h('div', { className: 'dri-hint', style: { margin: '10px 0 0' } },
+                  h('div', null, '监听中的端口（点击填入）：'),
+                  h('div', { style: { display: 'flex', flexWrap: 'wrap', gap: 6, marginTop: 6 } },
+                    ports.map((p) => h('button', { key: p.port, className: 'dri-btn dri-btn-mini', title: '绑定在 ' + p.addresses.join(', ') + '；点击填入端口 ' + p.port, onClick: () => pickPort(p) },
+                      String(p.port), p.process ? h('span', { className: 'dri-hint' }, ' ' + p.process) : null)))))
+          : null,
+        forwards.length > 0
+          ? h('div', { style: { marginTop: 12 } },
+              h('div', { className: 'dri-hint', style: { marginBottom: 4 } }, '当前转发（随 dsh 退出而关闭）：'),
+              forwards.map((f) => h('div', { key: f.id, className: 'dri-wsRow', style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
+                h('code', { className: 'dri-code' }, f.alias + ' ' + f.remoteHost + ':' + f.remotePort + ' → ' + f.url),
+                f.lastError ? h('span', { className: 'dri-error', title: f.lastError }, '通道错误') : null,
+                h('span', { style: { flex: 1 } }),
+                h('button', { className: 'dri-btn dri-btn-mini', onClick: () => openInSidebarBrowser(f.url) }, '打开'),
+                h('button', { className: 'dri-btn dri-btn-mini dri-btn-danger', disabled: !!busy, onClick: () => close(f.id) }, '关闭'))))
+          : null)
+    }
+
     function SshHostsSection(props) {
       const { useSshHosts, load, saveHost, deleteHost, testConnection, importHosts, listRemoteDir, mkdirRemote, removeRemote, createPlaceholder, reloadPlaceholders } = props
       const state = useSshHosts((snap) => snap)
@@ -762,6 +861,8 @@ window.__ModuleLoader__.load({
               onEdit: () => setEditing({ mode: 'edit', host }),
               onDelete: () => setPendingDelete(host.id),
             }))),
+
+        hosts.length > 0 ? h(PortForwardsBlock, { key: 'forwards', hosts }) : null,
 
         editing ? h(HostForm, {
           initial: editing.mode === 'edit' ? {
@@ -1259,23 +1360,25 @@ window.__ModuleLoader__.load({
       // SSH 端口转发 → 右侧边栏浏览器：host 半没有插件可用的推送事件（转发事件是核心
       // 白名单），所以用一条长轮询端点收「新开的转发」。首个调用用 -1 只取游标，
       // 页面刷新不会重放旧宣告；失败（host 半未升级/网关超时）退避重试，绝不抛出。
+      /** 在右侧边栏「浏览器」页里打开 URL（设置卡「端口转发」区块与长轮询共用）。 */
+      const openInSidebarBrowser = (url) => {
+        let sidebarRight
+        try { sidebarRight = ctx.get('sidebarRight') } catch { sidebarRight = undefined }
+        if (!sidebarRight || typeof sidebarRight.openTab !== 'function') {
+          console.warn('[dsh-remote-ide] sidebarRight unavailable — open', url, 'in the right sidebar Browser manually')
+          return
+        }
+        try {
+          // 与官方浏览器面板自己开新页的调用完全一致（kind 'browser'，params.url 为初始地址）。
+          sidebarRight.openTab('browser', { params: { url }, revealIfOpened: false })
+        } catch (error) {
+          // 无在屏会话时 openTab 抛错（快捷键同款「请先打开一个会话」）。
+          console.warn('[dsh-remote-ide] sidebar browser open failed:', error && error.message, '— url:', url)
+        }
+      }
+      forwardDeps = { svc, openInSidebarBrowser }
       ctx.effect(() => {
         const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
-        const openInSidebarBrowser = (url) => {
-          let sidebarRight
-          try { sidebarRight = ctx.get('sidebarRight') } catch { sidebarRight = undefined }
-          if (!sidebarRight || typeof sidebarRight.openTab !== 'function') {
-            console.warn('[dsh-remote-ide] sidebarRight unavailable — open', url, 'in the right sidebar Browser manually')
-            return
-          }
-          try {
-            // 与官方浏览器面板自己开新页的调用完全一致（kind 'browser'，params.url 为初始地址）。
-            sidebarRight.openTab('browser', { params: { url }, revealIfOpened: false })
-          } catch (error) {
-            // 无在屏会话时 openTab 抛错（快捷键同款「请先打开一个会话」）。
-            console.warn('[dsh-remote-ide] sidebar browser open failed:', error && error.message, '— url:', url)
-          }
-        }
         let stopped = false
         let cursor = -1
         const run = async () => {

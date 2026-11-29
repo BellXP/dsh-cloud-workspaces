@@ -15,6 +15,7 @@ import type { JobRegistry } from '@deepseek-ai/dsh-jobs'
 import type { ExecResult, RemoteDirEntry, SshHostSummary } from './protocol'
 import type { SshRuntime } from './ssh-service'
 import { jobOwnerOf, startRemoteJob, type JobExecLike } from './job-runner'
+import { LISTENING_PORTS_COMMAND, parseListeningPorts } from './port-forward'
 import type { PortForwardManager, PortForwardRecord } from './port-forward'
 import { createPlaceholderDir, listPlaceholders } from './workspace'
 import { jsonSafe } from './jsonsafe'
@@ -458,11 +459,11 @@ export function sshPortForwardTool(runtime: SshRuntime, forwards: PortForwardMan
     description: 'Forward a TCP service listening on the remote server to http://127.0.0.1:<port> on the DSH machine ' +
       '(SSH local port forwarding, like `ssh -L`): the service becomes reachable from the user\'s browser and from the ' +
       'right-sidebar Browser tab. open = create (and, unless openInSidebar=false, load its URL in the sidebar Browser); ' +
-      'list = show forwards; close = stop one by id. Forwards live until closed or the Host restarts. ' +
+      'list = show forwards; close = stop one by id; ports = list the TCP ports the server is listening on right now (with process names), to find the port a service took. Forwards live until closed or the Host restarts. ' +
       'Typical: TensorBoard (6006), Jupyter (8888), a dev server. Start the service yourself with ssh_exec (run_in_background:true) first. ' +
       'Triggers: tensorboard, jupyter, open/show/preview a web page or port from the server, port forward, tunnel.',
     parameters: {
-      action: { type: 'string', enum: ['open', 'list', 'close'], description: 'open = forward a remote port; list = show forwards; close = stop one (needs id).', required: true },
+      action: { type: 'string', enum: ['open', 'list', 'close', 'ports'], description: 'open = forward a remote port; list = show forwards; close = stop one (needs id); ports = list ports the server listens on.', required: true },
       remotePort: { type: 'integer', description: 'Port the service listens on, as seen from the server (open).' },
       remoteHost: { type: 'string', description: 'Host the service listens on, as seen from the server. Default 127.0.0.1 (a service on the node itself).' },
       localPort: { type: 'integer', description: 'Loopback port on the DSH machine. Default: the same number, or any free port when that one is taken.' },
@@ -475,13 +476,31 @@ export function sshPortForwardTool(runtime: SshRuntime, forwards: PortForwardMan
         type: 'object',
         additionalProperties: false,
         properties: {
-          action: { type: 'string', enum: ['open', 'list', 'close'], required: true },
+          action: { type: 'string', enum: ['open', 'list', 'close', 'ports'], required: true },
+          ports: {
+            type: 'array',
+            items: {
+              type: 'object',
+              additionalProperties: false,
+              properties: {
+                port: { type: 'integer', required: true },
+                addresses: { type: 'array', items: { type: 'string' }, required: true },
+                connectHost: { type: 'string', required: true, description: 'remoteHost to pass to open for this port.' },
+                process: { type: 'string' },
+              },
+            },
+          },
           forward: forwardSchema,
           forwards: { type: 'array', items: forwardSchema },
           closed: { type: 'boolean', description: 'close: whether the id matched a forward.' },
         },
       },
       render: (_args, value) => {
+        if (value.action === 'ports') {
+          if (value.ports === undefined || value.ports.length === 0) return text('no listening TCP ports reported (the server has no ss/netstat, or nothing is listening)')
+          return text(['port | bound to | process', '--- | --- | ---',
+            ...value.ports.map(p => `${p.port} | ${p.addresses.join(', ')} | ${p.process ?? '-'}`)].join('\n'))
+        }
         if (value.action === 'list') {
           if (value.forwards === undefined || value.forwards.length === 0) return text('no port forwards — call open with a remotePort')
           return text(['id | alias | remote → local url | connections', '--- | --- | --- | ---',
@@ -500,9 +519,14 @@ export function sshPortForwardTool(runtime: SshRuntime, forwards: PortForwardMan
         ].join('\n'))
       },
     },
-    async execute(args: { action: 'open' | 'list' | 'close'; remotePort?: number; remoteHost?: string; localPort?: number; openInSidebar?: boolean; id?: string; alias?: string }) {
+    async execute(args: { action: 'open' | 'list' | 'close' | 'ports'; remotePort?: number; remoteHost?: string; localPort?: number; openInSidebar?: boolean; id?: string; alias?: string }) {
       if (args.action === 'list') {
         return jsonSafe({ action: 'list' as const, forwards: forwards.list() })
+      }
+      if (args.action === 'ports') {
+        const alias = resolveAlias(runtime, args.alias)
+        const result = await runtime.engine.execUtility(alias, LISTENING_PORTS_COMMAND, 20_000)
+        return jsonSafe({ action: 'ports' as const, ports: parseListeningPorts(result.stdout) })
       }
       if (args.action === 'close') {
         const id = args.id?.trim() ?? ''

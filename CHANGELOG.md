@@ -2,6 +2,16 @@
 
 All notable changes to `dsh-cloud-workspaces` are documented here.
 
+## [v0.10.15] — 2026-11-29
+
+### Added
+- **Port forwards without the agent: a "端口转发" block on the SSH settings card.** Pick a host, type any port, "转发并打开" creates the forward and loads its URL in the right-sidebar Browser; the list below shows every live forward with 打开 / 关闭. The port is whatever the user's service took, so "扫描监听端口" runs `ss -ltnp` on the host (through the connection's helper shell, immune to slow login rc) and offers each listening port as a chip with its process name; clicking one fills the port and the address to connect to (loopback unless the service is bound to a specific interface such as a ModelArts pod IP, where sshd listens on 2222 rather than 22).
+- `ssh_port_forward` action `ports` and endpoint `ssh-remote/listRemotePorts` behind the picker; `parseListeningPorts` tolerates login banners, IPv6 and wildcard bindings, and missing `ss`.
+- Tests (+4, 239 total): parser against the real `dmtp-debug` shape; tool and endpoint results schema-aligned and lossless-JSON. A jsdom smoke run (outside the suite) drove the settings block: scan → chip → forward → sidebar `openTab('browser')` → close.
+
+### Fixed
+- The settings block read `svc()`/`openInSidebarBrowser` from the `apply` scope, where they do not exist (would have thrown on mount); both now arrive through a module-level `forwardDeps` like the workspace picker.
+
 ## [v0.10.14] — 2026-11-28
 
 ### Added
