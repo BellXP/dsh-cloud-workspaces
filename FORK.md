@@ -338,6 +338,22 @@ applyable with `git apply` onto a fresh upstream clone). Summary of the changes:
       passes on the built `lib/`; it now locates the `HostStore` chunk by class name because the
       shared chunk is no longer named `engine-*`.
 
+18. **Fix: overflow SSH connections when the server refuses a channel open** (2026-11-29, v0.10.16) — the engine
+    keeps one ssh2 client per alias and multiplexes every channel on it (helper shell, SFTP, sidebar terminals,
+    agent shells, one-shot exec). On the shared `flex-0522-4-inter` pod (`MaxSessions 10`) several DSH sessions filled
+    the ten sessions and every further `client.exec` failed with `(SSH) Channel open failure: open failed`; the bash
+    tool reported "persistent shell fell back to one-shot exec" and failed. `exec`, `openChannel` and `openShellChannel`
+    now go through `openWithOverflow`: on that refusal (message prefix or ssh2 `reason === 1`) they retry on up to two
+    overflow connections of the same host (`connectRecord(alias, false)`, created on demand, concurrent creators
+    share one attempt through `connectingOverflow` keyed `${alias}#${n}`, dropped when closed, swept when idle,
+    ended on `dispose()` and `removeHost()`). Without a refusal the primary path is unchanged except for two
+    declared deltas: (a) the primary client's `error`/`close` listeners only touch engine state when the record is
+    still the pooled one (a replaced record's late event used to set `state='failed'` spuriously); (b) a shell
+    channel counts as `inFlight` until it closes, so a live persistent shell keeps its connection out of the idle
+    sweep (the shell's own idle timer still closes it). The existing engine/connection/subprocess tests are
+    unchanged; `tests/engine-overflow.test.ts` (+8) covers the retry, the all-refuse case, the sweep, a live shell
+    on an overflow connection, a refusal on the first overflow connection and `removeHost()`.
+
 ## Rebuild (after editing src/ — client/index.js needs no build)
 
 ```powershell

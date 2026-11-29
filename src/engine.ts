@@ -706,8 +706,17 @@ export class SshEngine {
   private readonly store: HostStore
   private readonly opts: Required<EngineOptions>
   private readonly pool = new Map<string, PoolRecord>()
+  /**
+   * Overflow connections per alias, in retry order. A server that caps the
+   * sessions per connection (sshd `MaxSessions`) refuses further channel
+   * opens on the primary; the agent-facing channel opens then retry on these
+   * records, which are created on demand and swept like the primary ones.
+   */
+  private readonly overflow = new Map<string, PoolRecord[]>()
   /** In-flight connect attempts (concurrent callers await instead of racing). */
   private readonly connecting = new Map<string, Promise<PoolRecord>>()
+  /** In-flight overflow connect attempts, keyed `${alias}#${attempt}` (separate from `connecting`). */
+  private readonly connectingOverflow = new Map<string, Promise<PoolRecord>>()
   private sweepTimer: NodeJS.Timeout | undefined
   /** Alias of the connection the IDE workspace is bound to ('' = none). */
   private activeAlias = ''
@@ -756,6 +765,7 @@ export class SshEngine {
     // Disconnect first when the removed host is the active one.
     if (this.activeAlias === alias) this.disconnect()
     this.dropConnection(alias)
+    this.dropOverflow(alias)
     return this.store.remove(alias)
   }
 
@@ -856,58 +866,13 @@ export class SshEngine {
     return attempt
   }
 
-  /** Build one pooled connection record (pool + in-flight registry updated). */
+  /**
+   * Build the primary pooled connection record. The pool and in-flight
+   * registry are updated here: a failed attempt leaves no record behind.
+   */
   private async openPoolRecord(alias: string): Promise<PoolRecord> {
     try {
-      const entry = this.store.get(alias)
-      if (entry === undefined) throw new Error(`unknown host: ${alias}`)
-      this.dropConnection(alias)
-
-      const record: PoolRecord = {
-        client: undefined as unknown as Client,
-        hops: [],
-        idleAt: Date.now(),
-        broken: false,
-        inFlight: 0,
-      }
-      this.pool.set(alias, record)
-      const config = buildConnectConfig(entry, undefined, this.opts.connectTimeoutMs)
-      if (entry.proxyJump.length > 0) {
-        const hops = await this.connectHops(entry)
-        config.sock = hops[hops.length - 1]!.sock
-        record.hops = hops.map(h => h.client)
-      } else if (entry.httpProxy !== undefined) {
-        config.sock = await connectHttpProxy(entry.httpProxy, entry.host, entry.port, this.opts.connectTimeoutMs)
-      }
-      let client: Client
-      try {
-        client = await connectClient(config, entry.auth.kind === 'password' ? entry.auth.password : undefined)
-      } catch (error) {
-        // 目标连接失败时跳板链已建立——显式释放，否则泄漏。
-        for (const hop of record.hops) {
-          try { hop.end() } catch { /* already closed */ }
-        }
-        throw error
-      }
-      record.client = client
-      client.on('error', (error) => {
-        record.broken = true
-        if (this.activeAlias === alias) {
-          this.state = 'failed'
-          this.lastError = error instanceof Error ? error.message : String(error)
-        }
-      })
-      client.on('close', () => {
-        record.broken = true
-        record.utilityShell?.then((shell) => shell.close()).catch(() => {})
-        record.utilityShell = undefined
-        if (this.activeAlias === alias) {
-          this.state = 'disconnected'
-          this.activeAlias = ''
-          this.connectedAt = undefined
-        }
-      })
-      record.idleAt = Date.now()
+      const { record } = await this.connectRecord(alias, true)
       return record
     } catch (error) {
       this.pool.delete(alias)
@@ -915,6 +880,133 @@ export class SshEngine {
     } finally {
       this.connecting.delete(alias)
     }
+  }
+
+  /**
+   * Connect one record for a host: resolve the entry, build the connect
+   * config, open the jump chain or HTTP proxy socket, connect and attach
+   * the client listeners. `primary` selects where the record is registered
+   * (`pool`, replacing any previous primary); an overflow record is
+   * registered by `overflowRecord` once it is connected.
+   */
+  private async connectRecord(alias: string, primary: boolean): Promise<{ record: PoolRecord; client: Client }> {
+    const entry = this.store.get(alias)
+    if (entry === undefined) throw new Error(`unknown host: ${alias}`)
+    if (primary) this.dropConnection(alias)
+
+    const record: PoolRecord = {
+      client: undefined as unknown as Client,
+      hops: [],
+      idleAt: Date.now(),
+      broken: false,
+      inFlight: 0,
+    }
+    if (primary) this.pool.set(alias, record)
+    const config = buildConnectConfig(entry, undefined, this.opts.connectTimeoutMs)
+    if (entry.proxyJump.length > 0) {
+      const hops = await this.connectHops(entry)
+      config.sock = hops[hops.length - 1]!.sock
+      record.hops = hops.map(h => h.client)
+    } else if (entry.httpProxy !== undefined) {
+      config.sock = await connectHttpProxy(entry.httpProxy, entry.host, entry.port, this.opts.connectTimeoutMs)
+    }
+    let client: Client
+    try {
+      client = await connectClient(config, entry.auth.kind === 'password' ? entry.auth.password : undefined)
+    } catch (error) {
+      // 目标连接失败时跳板链已建立——显式释放，否则泄漏。
+      for (const hop of record.hops) {
+        try { hop.end() } catch { /* already closed */ }
+      }
+      throw error
+    }
+    record.client = client
+    client.on('error', (error) => {
+      record.broken = true
+      if (primary && this.pool.get(alias) === record && this.activeAlias === alias) {
+        this.state = 'failed'
+        this.lastError = error instanceof Error ? error.message : String(error)
+      }
+    })
+    client.on('close', () => {
+      record.broken = true
+      record.utilityShell?.then((shell) => shell.close()).catch(() => {})
+      record.utilityShell = undefined
+      if (!primary) {
+        // An overflow record is only reachable through its slot: drop it.
+        const records = this.overflow.get(alias)
+        const index = records?.indexOf(record) ?? -1
+        if (records !== undefined && index >= 0) delete records[index]
+        return
+      }
+      if (this.pool.get(alias) === record && this.activeAlias === alias) {
+        this.state = 'disconnected'
+        this.activeAlias = ''
+        this.connectedAt = undefined
+      }
+    })
+    record.idleAt = Date.now()
+    return { record, client }
+  }
+
+  /**
+   * The `attempt`-th (0-based) overflow record of a host, connected on
+   * demand. Concurrent requests share the in-flight attempt through the
+   * `connectingOverflow` registry, keyed `${alias}#${attempt}`.
+   */
+  private async overflowRecord(alias: string, attempt: number): Promise<PoolRecord> {
+    // One array object per alias, registered before any await, so that a
+    // concurrent sweep cannot make two creators register different arrays.
+    const records = this.overflow.get(alias) ?? []
+    this.overflow.set(alias, records)
+    const existing = records[attempt]
+    if (existing !== undefined && existing.client !== undefined && !existing.broken) return existing
+    const key = `${alias}#${attempt}`
+    const inflight = this.connectingOverflow.get(key)
+    if (inflight !== undefined) return inflight
+    const created = (async () => {
+      try {
+        const { record } = await this.connectRecord(alias, false)
+        // Re-read: the sweep may have deleted the alias entry meanwhile.
+        const current = this.overflow.get(alias) ?? records
+        current[attempt] = record
+        this.overflow.set(alias, current)
+        return record
+      } finally {
+        this.connectingOverflow.delete(key)
+      }
+    })()
+    this.connectingOverflow.set(key, created)
+    void created.catch(() => {})
+    return created
+  }
+
+  /** ssh2's report of a server-side channel-open refusal (e.g. sshd MaxSessions). */
+  private isChannelOpenRefusal(error: unknown): boolean {
+    if (!(error instanceof Error)) return false
+    if (error.message.startsWith('(SSH) Channel open failure')) return true
+    return (error as { reason?: unknown }).reason === 1
+  }
+
+  /**
+   * Run `open` on the primary connection; when the server refuses the
+   * channel open, retry on the overflow connections (up to `retries`).
+   * Any other error, and the last refusal, propagates to the caller.
+   */
+  private async openWithOverflow<T>(alias: string, open: (record: PoolRecord) => Promise<T>, retries = 2): Promise<T> {
+    let lastError: unknown
+    for (let attempt = 0; attempt <= retries; attempt++) {
+      const record = attempt === 0
+        ? await this.ensureConnection(alias)
+        : await this.overflowRecord(alias, attempt - 1)
+      try {
+        return await open(record)
+      } catch (error) {
+        if (!this.isChannelOpenRefusal(error)) throw error
+        lastError = error
+      }
+    }
+    throw lastError
   }
 
   /** Open the jump chain for an entry (returns hop sockets in order). */
@@ -1031,76 +1123,77 @@ export class SshEngine {
    * are buffered until the first listener appears.
    */
   async openChannel(alias: string, command: string, options?: { cwd?: string }): Promise<SshExecChannel> {
-    const record = await this.ensureConnection(alias)
-    record.inFlight += 1
-    record.idleAt = Date.now()
-    return await new Promise<SshExecChannel>((resolve, reject) => {
-      const prefix = options?.cwd ? `cd ${quoteSh(options.cwd)} && ` : ''
-      record.client.exec(prefix + command, (error, stream) => {
-        if (error) {
-          record.inFlight -= 1
-          record.idleAt = Date.now()
-          reject(error)
-          return
-        }
-        const stdoutListeners: Array<(chunk: Buffer) => void> = []
-        const stderrListeners: Array<(chunk: Buffer) => void> = []
-        const closeListeners: Array<(code: number | null, signal: string | null) => void> = []
-        const pending: { stdout: Buffer[]; stderr: Buffer[] } = { stdout: [], stderr: [] }
-        let pendingClose: readonly [number | null, string | null] | undefined
-        const release = (): void => {
-          record.inFlight -= 1
-          record.idleAt = Date.now()
-        }
-        stream.on('data', (chunk: Buffer) => {
-          if (stdoutListeners.length === 0) pending.stdout.push(chunk)
-          else for (const listener of stdoutListeners) listener(chunk)
-        })
-        stream.stderr.on('data', (chunk: Buffer) => {
-          if (stderrListeners.length === 0) pending.stderr.push(chunk)
-          else for (const listener of stderrListeners) listener(chunk)
-        })
-        stream.on('close', (code: number | null, signal: string | null) => {
-          release()
-          if (closeListeners.length === 0) pendingClose = [code, signal]
-          else for (const listener of closeListeners) listener(code, signal)
-        })
-        // A transport error surfaces through close; keep the stream safe from
-        // an unhandled 'error' event.
-        stream.on('error', () => {})
-        resolve({
-          onStdout(listener) {
-            stdoutListeners.push(listener)
-            if (pending.stdout.length > 0) {
-              const buffered = pending.stdout.splice(0)
-              for (const chunk of buffered) listener(chunk)
-            }
-          },
-          onStderr(listener) {
-            stderrListeners.push(listener)
-            if (pending.stderr.length > 0) {
-              const buffered = pending.stderr.splice(0)
-              for (const chunk of buffered) listener(chunk)
-            }
-          },
-          onClose(listener) {
-            if (pendingClose !== undefined) {
-              const [code, signal] = pendingClose
-              pendingClose = undefined
-              listener(code, signal)
-              return
-            }
-            closeListeners.push(listener)
-          },
-          write(data) {
-            if (!stream.destroyed) stream.write(data)
-          },
-          end() {
-            if (!stream.destroyed && !stream.writableEnded) stream.end()
-          },
-          close() {
-            stream.close()
-          },
+    const prefix = options?.cwd ? `cd ${quoteSh(options.cwd)} && ` : ''
+    return await this.openWithOverflow(alias, async (record) => {
+      record.inFlight += 1
+      record.idleAt = Date.now()
+      return await new Promise<SshExecChannel>((resolve, reject) => {
+        record.client.exec(prefix + command, (error, stream) => {
+          if (error) {
+            record.inFlight -= 1
+            record.idleAt = Date.now()
+            reject(error)
+            return
+          }
+          const stdoutListeners: Array<(chunk: Buffer) => void> = []
+          const stderrListeners: Array<(chunk: Buffer) => void> = []
+          const closeListeners: Array<(code: number | null, signal: string | null) => void> = []
+          const pending: { stdout: Buffer[]; stderr: Buffer[] } = { stdout: [], stderr: [] }
+          let pendingClose: readonly [number | null, string | null] | undefined
+          const release = (): void => {
+            record.inFlight -= 1
+            record.idleAt = Date.now()
+          }
+          stream.on('data', (chunk: Buffer) => {
+            if (stdoutListeners.length === 0) pending.stdout.push(chunk)
+            else for (const listener of stdoutListeners) listener(chunk)
+          })
+          stream.stderr.on('data', (chunk: Buffer) => {
+            if (stderrListeners.length === 0) pending.stderr.push(chunk)
+            else for (const listener of stderrListeners) listener(chunk)
+          })
+          stream.on('close', (code: number | null, signal: string | null) => {
+            release()
+            if (closeListeners.length === 0) pendingClose = [code, signal]
+            else for (const listener of closeListeners) listener(code, signal)
+          })
+          // A transport error surfaces through close; keep the stream safe from
+          // an unhandled 'error' event.
+          stream.on('error', () => {})
+          resolve({
+            onStdout(listener) {
+              stdoutListeners.push(listener)
+              if (pending.stdout.length > 0) {
+                const buffered = pending.stdout.splice(0)
+                for (const chunk of buffered) listener(chunk)
+              }
+            },
+            onStderr(listener) {
+              stderrListeners.push(listener)
+              if (pending.stderr.length > 0) {
+                const buffered = pending.stderr.splice(0)
+                for (const chunk of buffered) listener(chunk)
+              }
+            },
+            onClose(listener) {
+              if (pendingClose !== undefined) {
+                const [code, signal] = pendingClose
+                pendingClose = undefined
+                listener(code, signal)
+                return
+              }
+              closeListeners.push(listener)
+            },
+            write(data) {
+              if (!stream.destroyed) stream.write(data)
+            },
+            end() {
+              if (!stream.destroyed && !stream.writableEnded) stream.end()
+            },
+            close() {
+              stream.close()
+            },
+          })
         })
       })
     })
@@ -1131,77 +1224,102 @@ export class SshEngine {
     return new PersistentShellImpl(this, alias, initial.stream, options?.initialCwd, this.opts.idleTimeoutMs, envScript)
   }
 
-  /** Open one raw shell channel on the host's pooled connection (default `bash -l`). */
+  /**
+   * Open one raw shell channel on the host's pooled connection (default
+   * `bash -l`); a refused channel open retries on the overflow connections.
+   * The channel counts as in flight until it closes, so a live shell keeps
+   * its connection out of the idle sweep (the shell's own idle timer closes it).
+   */
   async openShellChannel(alias: string, command?: string): Promise<{ stream: import('ssh2').ClientChannel }> {
-    const record = await this.ensureConnection(alias)
-    return await new Promise<{ stream: import('ssh2').ClientChannel }>((resolve, reject) => {
+    return await this.openWithOverflow(alias, record => new Promise<{ stream: import('ssh2').ClientChannel }>((resolve, reject) => {
+      record.inFlight += 1
+      record.idleAt = Date.now()
       record.client.exec(command ?? 'bash -l', (error, stream) => {
-        if (error !== undefined && error !== null) reject(error)
-        else resolve({ stream })
+        if (error !== undefined && error !== null) {
+          record.inFlight -= 1
+          record.idleAt = Date.now()
+          reject(error)
+          return
+        }
+        stream.once('close', () => {
+          record.inFlight -= 1
+          record.idleAt = Date.now()
+        })
+        resolve({ stream })
       })
-    })
+    }))
   }
 
   /** Run one command on a host with a timeout and output caps. */
   async exec(alias: string, command: string, options?: { timeoutMs?: number; cwd?: string }): Promise<ExecResult> {
-    const record = await this.ensureConnection(alias)
     const started = Date.now()
     const timeoutMs = options?.timeoutMs ?? this.opts.defaultExecTimeoutMs
-    record.inFlight += 1
-    record.idleAt = Date.now()
+    const prefix = options?.cwd ? `cd ${quoteSh(options.cwd)} && ` : ''
+    // The channel-open error is rethrown for the overflow retry; it is
+    // reported as a failed result (not thrown) only when every attempt refused.
+    let openError: Error | undefined
     try {
-      return await new Promise<ExecResult>((resolve) => {
-        const prefix = options?.cwd ? `cd ${quoteSh(options.cwd)} && ` : ''
-        record.client.exec(prefix + command, (error, stream) => {
-          if (error) {
-            resolve({
-              success: false,
-              exitCode: null,
-              timedOut: false,
-              stdout: '',
-              stderr: '',
-              durationMs: Date.now() - started,
-              error: error.message,
-            })
-            return
-          }
-          const stdout: { text: string; truncated: boolean } = { text: '', truncated: false }
-          const stderr: { text: string; truncated: boolean } = { text: '', truncated: false }
-          let timedOut = false
-          const timer = setTimeout(() => {
-            timedOut = true
-            stream.close()
-          }, timeoutMs)
-          stream.on('data', (chunk: Buffer) => appendOutput(stdout, chunk, this.opts.maxOutputBytes))
-          stream.stderr.on('data', (chunk: Buffer) => appendOutput(stderr, chunk, this.opts.maxOutputBytes))
-          stream.on('close', (code: number | null) => {
-            clearTimeout(timer)
-            resolve({
-              success: !timedOut && (code === null || code === 0),
-              exitCode: timedOut ? null : code,
-              timedOut,
-              stdout: stdout.text,
-              stderr: stderr.text,
-              durationMs: Date.now() - started,
-            })
-          })
-          stream.on('error', () => {
-            clearTimeout(timer)
-            resolve({
-              success: false,
-              exitCode: null,
-              timedOut,
-              stdout: stdout.text,
-              stderr: stderr.text,
-              durationMs: Date.now() - started,
-              error: 'channel error',
+      return await this.openWithOverflow(alias, async (record) => {
+        record.inFlight += 1
+        record.idleAt = Date.now()
+        try {
+          return await new Promise<ExecResult>((resolve, reject) => {
+            record.client.exec(prefix + command, (error, stream) => {
+              if (error) {
+                openError = error
+                reject(error)
+                return
+              }
+              const stdout: { text: string; truncated: boolean } = { text: '', truncated: false }
+              const stderr: { text: string; truncated: boolean } = { text: '', truncated: false }
+              let timedOut = false
+              const timer = setTimeout(() => {
+                timedOut = true
+                stream.close()
+              }, timeoutMs)
+              stream.on('data', (chunk: Buffer) => appendOutput(stdout, chunk, this.opts.maxOutputBytes))
+              stream.stderr.on('data', (chunk: Buffer) => appendOutput(stderr, chunk, this.opts.maxOutputBytes))
+              stream.on('close', (code: number | null) => {
+                clearTimeout(timer)
+                resolve({
+                  success: !timedOut && (code === null || code === 0),
+                  exitCode: timedOut ? null : code,
+                  timedOut,
+                  stdout: stdout.text,
+                  stderr: stderr.text,
+                  durationMs: Date.now() - started,
+                })
+              })
+              stream.on('error', () => {
+                clearTimeout(timer)
+                resolve({
+                  success: false,
+                  exitCode: null,
+                  timedOut,
+                  stdout: stdout.text,
+                  stderr: stderr.text,
+                  durationMs: Date.now() - started,
+                  error: 'channel error',
+                })
+              })
             })
           })
-        })
+        } finally {
+          record.inFlight -= 1
+          record.idleAt = Date.now()
+        }
       })
-    } finally {
-      record.inFlight -= 1
-      record.idleAt = Date.now()
+    } catch (error) {
+      if (openError === undefined || error !== openError) throw error
+      return {
+        success: false,
+        exitCode: null,
+        timedOut: false,
+        stdout: '',
+        stderr: '',
+        durationMs: Date.now() - started,
+        error: openError.message,
+      }
     }
   }
 
@@ -1572,7 +1690,7 @@ export class SshEngine {
 
   // ----------------------------------------------------------------- sweep
 
-  /** Close idle connections (keeps the active one and pinned ones). */
+  /** Close idle connections (keeps the active one and pinned ones) and idle overflow connections. */
   private sweep(): void {
     const now = Date.now()
     for (const [alias, record] of this.pool) {
@@ -1580,6 +1698,34 @@ export class SshEngine {
       if (alias === this.activeAlias) continue
       if (now - record.idleAt < this.opts.idleTimeoutMs) continue
       this.dropConnection(alias)
+    }
+    for (const [alias, records] of this.overflow) {
+      for (let index = 0; index < records.length; index++) {
+        const record = records[index]
+        if (record === undefined || record.inFlight > 0) continue
+        if (now - record.idleAt < this.opts.idleTimeoutMs) continue
+        this.endRecord(record)
+        delete records[index]
+      }
+      if (records.every(record => record === undefined)) this.overflow.delete(alias)
+    }
+  }
+
+  /** End one overflow record's client and jump chain. */
+  private endRecord(record: PoolRecord): void {
+    for (const hop of record.hops) {
+      try { hop.end() } catch { /* already closed */ }
+    }
+    try { record.client.end() } catch { /* already closed */ }
+  }
+
+  /** End every overflow connection of a host (explicit teardown only; idle ones go via sweep). */
+  private dropOverflow(alias: string): void {
+    const records = this.overflow.get(alias)
+    if (records === undefined) return
+    this.overflow.delete(alias)
+    for (const record of records) {
+      if (record !== undefined) this.endRecord(record)
     }
   }
 
@@ -1601,6 +1747,12 @@ export class SshEngine {
       this.sweepTimer = undefined
     }
     for (const alias of [...this.pool.keys()]) this.dropConnection(alias)
+    for (const [alias, records] of this.overflow) {
+      for (const record of records) {
+        if (record !== undefined) this.endRecord(record)
+      }
+      this.overflow.delete(alias)
+    }
     this.activeAlias = ''
     this.state = 'disconnected'
   }

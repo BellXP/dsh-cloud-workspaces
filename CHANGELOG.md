@@ -2,6 +2,12 @@
 
 All notable changes to `dsh-cloud-workspaces` are documented here.
 
+## [v0.10.16] — 2026-11-29
+
+### Fixed
+- **Overflow SSH connections when the server refuses a channel open (sshd `MaxSessions`).** Every channel of a host — helper shell, SFTP, sidebar terminals, agent shells, one-shot exec — shared the one pooled TCP connection, so a pod with `MaxSessions 10` that already carried 10 sessions answered every further `client.exec` with `(SSH) Channel open failure: open failed` and the bash tool fell back to a failing one-shot exec. The agent-facing opens (`exec`, `openChannel`, `openShellChannel`) now detect that refusal and retry on up to two overflow connections of the same host, created on demand and shared by every caller of the alias (concurrent requests await one connect attempt). Overflow connections are swept like the primary ones when idle with nothing in flight, are closed on `dispose()` and `removeHost()`, and drop themselves when the transport closes. A shell channel now counts as in flight until it closes, so a live shell keeps its connection (primary or overflow) out of the idle sweep; the shell's own idle timer still closes it. Without a refusal nothing changes: the primary connection is used exactly as before and no second client is constructed. SFTP, terminals, port forwards and ping keep the primary connection.
+- Tests (+8, 247 total): no refusal → one client; refusal → exec and shell land on the second connection and reuse it; all refuse → the channel-open failure reaches the caller (`exec` as a failed result, `openChannel`/`openShellChannel` as a rejection); a non-refusal exec error is not retried; sweep drops the idle overflow connection and keeps the active one; a live shell on an overflow connection survives the sweep; a refusal on the first overflow connection retries on the second; `removeHost()` ends the overflow connections.
+
 ## [v0.10.15] — 2026-11-29
 
 ### Added
